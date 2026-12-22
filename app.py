@@ -20,21 +20,28 @@ from auto_updater import (
 )
 from chatbot_engine import ask_cineflix_bot, build_chat_search_index, resolve_api_key
 from data_pipeline import (
+    apply_filters,
     clear_watchlist,
     fetch_extra_details_live,
     fetch_posters_for_rows,
     fetch_series_episode_info,
     fetch_series_episodes_for_rows,
+    fetch_single_title_details,
     fetch_trailer_for_title,
     load_and_prepare_data,
+    load_core_data,
     load_or_build_tfidf,
+    load_search_data,
+    load_tfidf_only,
     load_watchlist,
     recommend_movies,
     recommend_similar_to_movie,
+    search_movies_fast,
     shorten_story,
     smart_filter_selection,
     toggle_watchlist_item,
 )
+from fuzzy_search import load_or_build_fuzzy_index, normalize_text, resolve_search_query
 
 ICON_PATH = Path(__file__).resolve().parent / ".streamlit" / "cineflix_icon.png"
 
@@ -698,6 +705,21 @@ div[data-testid="stElementContainer"]:has(.wl-is-saved) + div[data-testid="stEle
     flex-wrap: wrap;
     gap: 0.5rem;
 }
+.search-assist-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.36rem 0.78rem;
+    border-radius: 10px;
+    background: rgba(30, 41, 59, 0.78);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    color: #E0F2FE;
+    font-size: 0.83rem;
+    margin: 0.1rem 0 0.45rem 0;
+}
+.search-assist-bar strong {
+    color: #38BDF8;
+}
 
 /* Floating Round AI Chatbot Button (Bottom-Right Corner) */
 @keyframes fabBlueGlow {
@@ -872,11 +894,89 @@ def trigger_buffer(title: str, subtitle: str, duration: float = 0.45) -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def get_engine_resources() -> tuple[pd.DataFrame, dict, object, object, object]:
-    df, meta = load_and_prepare_data()
-    vec, mat = load_or_build_tfidf(df)
-    chat_index = build_chat_search_index(df, mat)
-    return df, meta, vec, mat, chat_index
+def get_core_resources() -> tuple[pd.DataFrame, dict]:
+    return load_core_data()
+
+
+@st.cache_resource(show_spinner=False)
+def get_search_resources() -> tuple[pd.DataFrame, dict]:
+    search_meta = load_search_data()
+    fuzzy_idx = load_or_build_fuzzy_index(None)
+    return search_meta, fuzzy_idx
+
+
+@st.cache_resource(show_spinner=False)
+def get_tfidf_resources() -> tuple[object, object]:
+    return load_tfidf_only()
+
+
+@st.cache_resource(show_spinner=False)
+def get_full_catalog_resources() -> tuple[pd.DataFrame, dict, object, object]:
+    df_full, meta = load_and_prepare_data()
+    vec, mat = get_tfidf_resources()
+    return df_full, meta, vec, mat
+
+
+@st.cache_resource(show_spinner=False)
+def get_chat_resources() -> tuple[pd.DataFrame, object, object, object]:
+    df_full, _, vec, mat = get_full_catalog_resources()
+    chat_index = build_chat_search_index(df_full, mat)
+    return df_full, vec, mat, chat_index
+
+
+@st.cache_resource(show_spinner=False)
+def get_fuzzy_resources() -> dict:
+    _, fuzzy_idx = get_search_resources()
+    return fuzzy_idx
+
+
+def _clear_all_resource_caches() -> None:
+    get_core_resources.clear()
+    get_search_resources.clear()
+    get_tfidf_resources.clear()
+    get_full_catalog_resources.clear()
+    get_chat_resources.clear()
+    get_fuzzy_resources.clear()
+
+
+def _find_seed_title_matches(
+    df_core: pd.DataFrame,
+    search_meta: pd.DataFrame,
+    raw_query: str,
+    fuzzy_idx: dict,
+    limit: int = 30,
+) -> tuple[pd.DataFrame, dict]:
+    """Sub-50ms prefix-first and autocorrect title matcher for Similar Titles seed lookup."""
+    q_info = resolve_search_query(raw_query, fuzzy_idx)
+    eff = q_info["effective_query"]
+    if not eff:
+        return df_core.iloc[0:0], q_info
+
+    titles_norm = search_meta["title_norm"]
+    if len(eff) == 1:
+        hit_mask = titles_norm.str.startswith(eff)
+        matched = df_core.loc[hit_mask].sort_values("imdb_votes", ascending=False).head(limit)
+        return matched, q_info
+
+    starts = titles_norm.str.startswith(eff)
+    word_starts = (" " + titles_norm).str.contains(" " + eff, regex=False)
+    if q_info.get("is_prefix_mode") and len(eff.replace(" ", "")) <= 3:
+        hit_mask = starts | word_starts
+        if not hit_mask.any():
+            hit_mask = titles_norm.str.contains(eff, regex=False)
+        tier = starts.astype("int8") * 2 + word_starts.astype("int8")
+    else:
+        contains = titles_norm.str.contains(eff, regex=False)
+        hit_mask = starts | word_starts | contains
+        tier = starts.astype("int8") * 3 + word_starts.astype("int8") * 2 + contains.astype("int8")
+
+    if not hit_mask.any():
+        return df_core.iloc[0:0], q_info
+
+    matched = df_core.loc[hit_mask].copy()
+    matched["_tier"] = tier.loc[hit_mask]
+    matched = matched.sort_values(["_tier", "imdb_votes"], ascending=[False, False]).drop(columns=["_tier"]).head(limit)
+    return matched, q_info
 
 
 def _poster_gradient(genres_str: str) -> str:
@@ -930,7 +1030,8 @@ def _toggle_watchlist_cb(tt_id: str, title_str: str) -> None:
 @st.dialog("Movie & Series Details", width="medium")
 def show_movie_detail_dialog(df: pd.DataFrame, idx: int, meta_info: dict) -> None:
     """Medium-sized, richly formatted detail modal opened when clicking any poster."""
-    row = df.loc[idx]
+    base_row = df.loc[idx]
+    row = fetch_single_title_details(str(base_row["imdb_id"]), base_row)
     poster_url = meta_info.get("poster", "")
     stars_api = meta_info.get("stars", "")
     year_span = meta_info.get("span") or _format_year_span(row)
@@ -945,10 +1046,11 @@ def show_movie_detail_dialog(df: pd.DataFrame, idx: int, meta_info: dict) -> Non
     cast_str = str(row.get("cast", "")).strip() or stars_api
     tagline_str = str(row.get("tagline", "")).strip()
     release_date_str = str(row.get("release_date", "")).strip()
+    imdb_url = str(row.get("url") or f"https://www.imdb.com/title/{row['imdb_id']}/")
 
     if not overview or country_str == "Unknown":
         live_extra = fetch_extra_details_live(
-            str(row["imdb_id"]), str(row["title"]), str(row["year"]), str(row["content_type"])
+            str(row["imdb_id"]), str(row["title"]), str(row.get("year", "")), str(row["content_type"])
         )
         if not overview and live_extra["summary"]:
             overview = shorten_story(live_extra["summary"], max_chars=225)
@@ -959,15 +1061,17 @@ def show_movie_detail_dialog(df: pd.DataFrame, idx: int, meta_info: dict) -> Non
         if not directors_str and live_extra["network"]:
             directors_str = live_extra["network"]
 
+    rt_val_raw = row.get("runtime_minutes")
     runtime_pill = (
-        f'<span class="dlg-pill">{_svg("clock", "#38BDF8", 13)} {int(row["runtime_minutes"])} min</span>'
-        if pd.notna(row["runtime_minutes"]) and int(row["runtime_minutes"]) > 0
+        f'<span class="dlg-pill">{_svg("clock", "#38BDF8", 13)} {int(rt_val_raw)} min</span>'
+        if pd.notna(rt_val_raw) and int(rt_val_raw) > 0
         else ""
     )
+    orig_title_val = str(row.get("original_title") or "").strip()
     tagline_html = f'<div class="dlg-tagline">“{html.escape(tagline_str)}”</div>' if tagline_str else ""
     orig_html = (
-        f'<div class="dlg-row"><strong>Original Title:</strong> {html.escape(str(row["original_title"]))}</div>'
-        if str(row["original_title"]).strip() and str(row["original_title"]).strip() != str(row["title"]).strip()
+        f'<div class="dlg-row"><strong>Original Title:</strong> {html.escape(orig_title_val)}</div>'
+        if orig_title_val and orig_title_val != str(row["title"]).strip()
         else ""
     )
 
@@ -993,8 +1097,8 @@ def show_movie_detail_dialog(df: pd.DataFrame, idx: int, meta_info: dict) -> Non
                 ),
                 unsafe_allow_html=True,
             )
-        if row["url"]:
-            st.link_button("↗ Open on IMDb", str(row["url"]), width="stretch")
+        if imdb_url:
+            st.link_button("↗ Open on IMDb", imdb_url, width="stretch")
 
         yr_clean = str(int(row["year"])) if pd.notna(row["year"]) else ""
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1018,7 +1122,8 @@ def show_movie_detail_dialog(df: pd.DataFrame, idx: int, meta_info: dict) -> Non
         st.link_button("◎ Find Streaming / OTT", f"https://www.google.com/search?q={ott_q}", width="stretch")
 
     with col_info:
-        rt_mins = int(row["runtime_minutes"]) if pd.notna(row["runtime_minutes"]) and int(row["runtime_minutes"]) > 0 else 0
+        rt_val_check = row.get("runtime_minutes")
+        rt_mins = int(rt_val_check) if pd.notna(rt_val_check) and int(rt_val_check) > 0 else 0
         if rt_mins >= 60:
             rt_disp = f"{rt_mins // 60}h {rt_mins % 60}m ({rt_mins} min)"
         elif rt_mins > 0:
@@ -1160,8 +1265,9 @@ def _close_chat_dialog() -> None:
 
 
 @st.dialog("CineFlix Movie Guide", width="medium", on_dismiss=_close_chat_dialog)
-def show_chatbot_dialog(df: pd.DataFrame, tfidf_vec: object, tfidf_matrix: object, chat_index: object) -> None:
-    """Fast Groq-powered Movie & Series concierge (updates in-place without closing)."""
+def show_chatbot_dialog() -> None:
+    """Fast Groq-powered Movie & Series concierge (lazy-loads chat index on open)."""
+    df, tfidf_vec, tfidf_matrix, chat_index = get_chat_resources()
     if "chat_messages" not in st.session_state:
         st.session_state["chat_messages"] = [
             {
@@ -1250,9 +1356,9 @@ def show_chatbot_dialog(df: pd.DataFrame, tfidf_vec: object, tfidf_matrix: objec
                 added_titles = sync_res.get("last_added_titles") or []
                 added_ids = sync_res.get("last_added_ids") or []
                 if added_cnt > 0:
-                    get_engine_resources.clear()
+                    _clear_all_resource_caches()
                     st.session_state["loaded_sync_id"] = int(sync_res.get("sync_id") or 0)
-                    df_fresh, _, _, _, _ = get_engine_resources()
+                    df_fresh, _, _, _ = get_chat_resources()
                     m_rows = df_fresh[df_fresh["imdb_id"].isin(added_ids)].head(4)
                     bullets = "\n".join(f"- **{t}**" for t in added_titles)
                     reply = f"Auto-Sync complete! Added **{added_cnt}** new IMDb-verified Movies & TV Series to `cineflix_movies_series.csv`:\n{bullets}"
@@ -1508,29 +1614,22 @@ def main() -> None:
         "loaded_sync_id" in st.session_state
         and st.session_state["loaded_sync_id"] != cur_sync_id
     ):
-        get_engine_resources.clear()
+        _clear_all_resource_caches()
 
     if "engine_ready" not in st.session_state:
         boot = st.empty()
         render_buffer_animation(
             boot,
-            "Loading CineFlix Recommender...",
-            "Preparing 1,073,833+ movies & TV series",
+            "Loading CineFlix...",
+            "Opening lean high-speed cinema catalog",
         )
-        df, meta, tfidf_vec, tfidf_matrix, chat_index = get_engine_resources()
-        time.sleep(0.30)
+        df, meta = get_core_resources()
         boot.empty()
         st.session_state["engine_ready"] = True
     else:
-        df, meta, tfidf_vec, tfidf_matrix, chat_index = get_engine_resources()
+        df, meta = get_core_resources()
 
     st.session_state["loaded_sync_id"] = cur_sync_id
-    if not st.session_state.get("bg_sync_checked"):
-        st.session_state["bg_sync_checked"] = True
-        trigger_background_auto_sync(
-            api_key=resolve_api_key(st.session_state.get("user_groq_key", "")),
-            max_age_hours=24,
-        )
 
     if st.session_state.get("sync_notice"):
         st.toast(str(st.session_state.pop("sync_notice")))
@@ -1575,8 +1674,7 @@ def main() -> None:
         )
 
     if "animate_next" in st.session_state:
-        t_msg, s_msg = st.session_state.pop("animate_next")
-        trigger_buffer(t_msg, s_msg, duration=0.45)
+        st.session_state.pop("animate_next", None)
 
     # -----------------------------------------------------------------------
     # MAIN SCREEN FILTERS (Category, Year Select, Country, Movies/Series + 3-Option More Settings)
@@ -1652,7 +1750,7 @@ def main() -> None:
                 key="flt_sort",
             )
             if st.button("Reset All", width="stretch"):
-                for k in ["flt_genres", "flt_year_select", "flt_countries", "flt_content", "flt_format", "flt_rating", "flt_per_page", "flt_sort", "rec_page", "sim_page"]:
+                for k in ["flt_genres", "flt_year_select", "flt_countries", "flt_content", "flt_format", "flt_rating", "flt_per_page", "flt_sort", "rec_page", "sim_page", "explore_search_input", "raw_search_override"]:
                     st.session_state.pop(k, None)
                 st.session_state["search_text"] = ""
                 st.session_state["animate_next"] = ("Resetting Filters", "Refreshing CineFlix home screen...")
@@ -1669,14 +1767,15 @@ def main() -> None:
                     "AI Auto-Sync Running",
                     "Discovering & IMDb-verifying latest movies & series...",
                 )
+                df_full, _, vec_full, mat_full = get_full_catalog_resources()
                 res_sync = sync_new_movies_and_series(
                     api_key=resolve_api_key(st.session_state.get("user_groq_key", "")),
-                    df_existing=df,
-                    tfidf_vec=tfidf_vec,
-                    tfidf_matrix=tfidf_matrix,
+                    df_existing=df_full,
+                    tfidf_vec=vec_full,
+                    tfidf_matrix=mat_full,
                 )
                 sync_holder.empty()
-                get_engine_resources.clear()
+                _clear_all_resource_caches()
                 st.session_state["loaded_sync_id"] = int(res_sync.get("sync_id") or 0)
                 st.session_state["sync_notice"] = str(res_sync.get("message") or "Sync complete!")
                 st.rerun()
@@ -1704,14 +1803,15 @@ def main() -> None:
                     st.rerun()
             render_grid(df, wl_df, key_prefix="wl", show_match=False)
     elif mode == "Explore":
+        st.session_state.setdefault("explore_search_input", st.session_state.get("search_text", ""))
         with st.form("search_form", border=False):
             c_in, c_go = st.columns([4.5, 1])
             with c_in:
                 query = st.text_input(
                     "Search",
-                    value=st.session_state["search_text"],
-                    placeholder="Search title, director, actor, genre, or keyword (e.g., Christopher Nolan, Inception, Shah Rukh Khan)...",
+                    placeholder="Search title, director, actor — try 'a', 'ave', or typos like 'avegers', 'puspa', 'interstelar'...",
                     label_visibility="collapsed",
+                    key="explore_search_input",
                 )
             with c_go:
                 go = st.form_submit_button("Recommend", type="primary", width="stretch")
@@ -1719,6 +1819,7 @@ def main() -> None:
         if go:
             st.session_state["search_text"] = query
             st.session_state["rec_page"] = 1
+            st.session_state["raw_search_override"] = ""
 
         active_q = st.session_state["search_text"]
         rec_sig = (
@@ -1730,6 +1831,7 @@ def main() -> None:
             float(min_rating),
             sort_by,
             active_q,
+            st.session_state.get("raw_search_override", ""),
             int(per_page),
         )
         if st.session_state.get("rec_filter_sig") != rec_sig:
@@ -1746,43 +1848,148 @@ def main() -> None:
             or sort_by == "Newest Releases"
             or active_q.strip()
         )
-        filtered_df, relax_note = smart_filter_selection(
-            df,
-            selected_genres=selected_genres,
-            selected_countries=selected_countries,
-            selected_content_types=selected_content_types,
-            selected_formats=selected_formats,
-            year_range=year_range,
-            min_rating=min_rating,
-            min_votes=1000,
-            include_ai_synced=(sort_by == "Newest Releases" or bool(active_q.strip())),
-            has_narrow_selection=has_narrow,
+        flt_cache_sig = (
+            cur_sync_id,
+            tuple(selected_genres),
+            year_choice,
+            tuple(selected_countries),
+            tuple(selected_content_types),
+            tuple(selected_formats),
+            float(min_rating),
+            sort_by == "Newest Releases" or bool(active_q.strip()),
+            has_narrow,
         )
-
-        if go:
-            trigger_buffer(
-                "Finding Best Recommendations",
-                f"Scanning {len(filtered_df):,} movies & series matching your filters...",
-                duration=0.50,
+        if st.session_state.get("_flt_cache_sig") == flt_cache_sig:
+            filtered_indices, relax_note = st.session_state["_flt_cache_val"]
+        else:
+            filtered_df_tmp, relax_note = smart_filter_selection(
+                df,
+                selected_genres=selected_genres,
+                selected_countries=selected_countries,
+                selected_content_types=selected_content_types,
+                selected_formats=selected_formats,
+                year_range=year_range,
+                min_rating=min_rating,
+                min_votes=1000,
+                include_ai_synced=(sort_by == "Newest Releases" or bool(active_q.strip())),
+                has_narrow_selection=has_narrow,
             )
+            filtered_indices = filtered_df_tmp.index.to_numpy()
+            st.session_state["_flt_cache_sig"] = flt_cache_sig
+            st.session_state["_flt_cache_val"] = (filtered_indices, relax_note)
 
-        total_rec = len(filtered_df)
-        max_rec_pages = max(1, (total_rec + per_page - 1) // per_page)
-        rec_page = max(1, min(max_rec_pages, int(st.session_state.get("rec_page", 1))))
+        rec_page = max(1, int(st.session_state.get("rec_page", 1)))
         rec_offset = (rec_page - 1) * per_page
 
-        recs = recommend_movies(
-            df,
-            tfidf_vec,
-            tfidf_matrix,
-            filtered_df,
-            mood_query=active_q,
-            sort_by=sort_by,
-            top_n=per_page,
-            offset=rec_offset,
-            selected_genres=selected_genres,
-            selected_countries=selected_countries,
-        )
+        if active_q.strip():
+            search_meta, fuzzy_idx = get_search_resources()
+            if st.session_state.get("raw_search_override") == active_q:
+                q_norm_raw = normalize_text(active_q) or active_q.strip().lower()
+                q_info = {
+                    "raw_query": active_q,
+                    "norm_query": q_norm_raw,
+                    "effective_query": q_norm_raw,
+                    "corrected_query": "",
+                    "did_autocorrect": False,
+                    "is_prefix_mode": len(q_norm_raw.replace(" ", "")) <= 3,
+                }
+            else:
+                q_info = resolve_search_query(active_q, fuzzy_idx)
+
+            eff_q = q_info["effective_query"] or active_q.strip()
+            is_pref = bool(q_info.get("is_prefix_mode"))
+
+            recs = search_movies_fast(
+                df,
+                search_meta,
+                filtered_indices,
+                query=eff_q,
+                sort_by=sort_by,
+                top_n=per_page,
+                offset=rec_offset,
+                selected_genres=selected_genres,
+                selected_countries=selected_countries,
+                selected_content_types=selected_content_types,
+                selected_formats=selected_formats,
+                year_range=year_range,
+                min_rating=min_rating,
+                is_prefix_mode=is_pref,
+                tfidf_getter=get_tfidf_resources,
+            )
+            total_rec = int(recs.attrs.get("total_matched", len(recs)))
+
+            max_rec_pages = max(1, (total_rec + per_page - 1) // per_page)
+            if rec_page > max_rec_pages:
+                rec_page = max_rec_pages
+                rec_offset = (rec_page - 1) * per_page
+                st.session_state["rec_page"] = rec_page
+
+            if q_info.get("did_autocorrect"):
+                c_b1, c_b2, c_b3 = st.columns([3.2, 1.4, 0.9], vertical_alignment="center")
+                with c_b1:
+                    st.markdown(
+                        f'<div class="search-assist-bar">{_svg("sparkle")} Auto-corrected <span>&ldquo;{html.escape(active_q.strip())}&rdquo;</span> &rarr; <strong>&ldquo;{html.escape(q_info["corrected_query"])}&rdquo;</strong></div>',
+                        unsafe_allow_html=True,
+                    )
+                with c_b2:
+                    if st.button(f"Search '{active_q.strip()[:16]}' raw", key="use_raw_search_btn", width="stretch"):
+                        st.session_state["raw_search_override"] = active_q
+                        st.session_state["rec_page"] = 1
+                        st.rerun()
+                with c_b3:
+                    if st.button("✕ Clear", key="clear_explore_search", width="stretch"):
+                        st.session_state["search_text"] = ""
+                        st.session_state["raw_search_override"] = ""
+                        st.session_state.pop("explore_search_input", None)
+                        st.session_state["rec_page"] = 1
+                        st.rerun()
+            else:
+                c_b1, c_b3 = st.columns([4.6, 0.9], vertical_alignment="center")
+                with c_b1:
+                    lbl_prefix = (
+                        f'Prefix matches starting with <strong>&ldquo;{html.escape(eff_q)}&rdquo;</strong>'
+                        if is_pref
+                        else f'Search results for <strong>&ldquo;{html.escape(eff_q)}&rdquo;</strong>'
+                    )
+                    st.markdown(
+                        f'<div class="search-assist-bar">{_svg("sparkle")} {lbl_prefix}</div>',
+                        unsafe_allow_html=True,
+                    )
+                with c_b3:
+                    if st.button("✕ Clear", key="clear_explore_search", width="stretch"):
+                        st.session_state["search_text"] = ""
+                        st.session_state["raw_search_override"] = ""
+                        st.session_state.pop("explore_search_input", None)
+                        st.session_state["rec_page"] = 1
+                        st.rerun()
+        else:
+            sort_cache_sig = (flt_cache_sig, sort_by)
+            if st.session_state.get("_base_sort_sig") == sort_cache_sig:
+                sorted_base_idx = st.session_state["_base_sort_idx"]
+            else:
+                sorted_base = recommend_movies(
+                    df,
+                    None,
+                    None,
+                    df.iloc[filtered_indices],
+                    mood_query="",
+                    sort_by=sort_by,
+                    top_n=len(filtered_indices),
+                    offset=0,
+                    selected_genres=selected_genres,
+                    selected_countries=selected_countries,
+                )
+                sorted_base_idx = sorted_base.index.to_numpy()
+                st.session_state["_base_sort_sig"] = sort_cache_sig
+                st.session_state["_base_sort_idx"] = sorted_base_idx
+
+            total_rec = len(sorted_base_idx)
+            max_rec_pages = max(1, (total_rec + per_page - 1) // per_page)
+            rec_page = max(1, min(max_rec_pages, rec_page))
+            rec_offset = (rec_page - 1) * per_page
+            recs = df.iloc[sorted_base_idx[rec_offset : rec_offset + per_page]].copy()
+            recs["similarity_score"] = 0.0
+            recs["match_pct"] = 0.0
 
         yr_disp = year_choice if year_choice != "All Years" else f"{meta['year_min']}–{meta['year_max']}"
         range_lbl = f"{rec_offset + 1}–{rec_offset + len(recs)}" if len(recs) else "0"
@@ -1801,18 +2008,18 @@ def main() -> None:
         )
 
     else:
+        search_meta, fuzzy_idx = get_search_resources()
+        _, tfidf_matrix = get_tfidf_resources()
         c_q, c_pick = st.columns([1.2, 2])
         with c_q:
-            seed_q = st.text_input("Find Movie or Series", placeholder="Type name (e.g., Breaking Bad, Inception, 3 Idiots)...")
+            seed_q = st.text_input("Find Movie or Series", placeholder="Type name or prefix (e.g., a, ave, Breaking Bad, incepton)...")
         if seed_q.strip():
-            matches = (
-                df[df["title"].str.lower().str.contains(seed_q.strip().lower(), regex=False)]
-                .sort_values("imdb_votes", ascending=False)
-                .head(30)
-            )
+            matches, seed_info = _find_seed_title_matches(df, search_meta, seed_q, fuzzy_idx, limit=30)
+            if seed_info.get("did_autocorrect"):
+                st.caption(f"Auto-corrected **{seed_q.strip()}** → **{seed_info['corrected_query']}**")
         else:
             top_pop = df.sort_values("imdb_votes", ascending=False).head(25)
-            matches = pd.concat([df.loc[[st.session_state["seed_idx"]]], top_pop]).drop_duplicates(subset=["search_label"])
+            matches = pd.concat([df.loc[[st.session_state["seed_idx"]]], top_pop]).drop_duplicates(subset=["imdb_id"])
 
         if matches.empty:
             st.warning("No matching movie or series found.")
@@ -1833,7 +2040,6 @@ def main() -> None:
             if chosen_idx != st.session_state["seed_idx"]:
                 st.session_state["seed_idx"] = int(chosen_idx)
                 st.session_state["sim_page"] = 1
-                trigger_buffer("Matching Similar Titles", f"Finding titles like {df.loc[chosen_idx, 'title']}...", 0.45)
 
             sim_filters_active = bool(
                 selected_genres
@@ -1899,13 +2105,20 @@ def main() -> None:
                 key_prefix="sim",
             )
 
+    if not st.session_state.get("bg_sync_checked"):
+        st.session_state["bg_sync_checked"] = True
+        trigger_background_auto_sync(
+            api_key=resolve_api_key(st.session_state.get("user_groq_key", "")),
+            max_age_hours=24,
+        )
+
     # Floating Round Movie Guide Chat Button (Bottom-Right Corner)
     st.markdown('<span class="fab-anchor"></span>', unsafe_allow_html=True)
     if st.button("💬", key="fab_chat_btn", help="Open CineFlix Movie Guide"):
         st.session_state["chat_open"] = True
 
     if st.session_state.get("chat_open"):
-        show_chatbot_dialog(df, tfidf_vec, tfidf_matrix, chat_index)
+        show_chatbot_dialog()
 
 
 if __name__ == "__main__":

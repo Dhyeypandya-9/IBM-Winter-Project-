@@ -11,15 +11,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import requests
-import scipy.sparse as sp
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import linear_kernel
 
 from data_pipeline import fetch_series_episodes_for_rows
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
+    from sklearn.feature_extraction.text import TfidfVectorizer
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 XAI_URL = "https://api.x.ai/v1/chat/completions"
@@ -209,13 +211,15 @@ def _detect_endpoint(api_key: str, model_choice: str = "Auto") -> tuple[str, str
 
 def retrieve_chat_context(
     df: pd.DataFrame,
-    tfidf_vec: TfidfVectorizer,
-    tfidf_matrix: sp.csr_matrix,
+    tfidf_vec: Any,
+    tfidf_matrix: Any,
     query: str,
     chat_index: ChatSearchIndex | None = None,
     top_k: int = 8,
 ) -> pd.DataFrame:
     """Ultra-fast catalog retrieval returning rows indexed against the master df."""
+    from sklearn.metrics.pairwise import linear_kernel
+
     if chat_index is None:
         chat_index = build_chat_search_index(df, tfidf_matrix)
 

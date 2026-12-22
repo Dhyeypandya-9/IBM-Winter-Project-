@@ -9,13 +9,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import joblib
 import numpy as np
 import pandas as pd
 import requests
-import scipy.sparse as sp
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
 
 from chatbot_engine import (
     GROQ_URL,
@@ -25,8 +26,10 @@ from chatbot_engine import (
     resolve_api_key,
 )
 from data_pipeline import (
+    CACHE_CORE_PARQUET,
     CACHE_DIR,
     CACHE_PARQUET,
+    CORE_COLUMNS,
     DATASET_PATH,
     METADATA_PATH,
     POSTER_CACHE_PATH,
@@ -34,6 +37,8 @@ from data_pipeline import (
     TFIDF_VEC_PATH,
     TITLE_TYPE_LABELS,
     _count_pipe_tokens,
+    build_core_cache_from_df,
+    build_search_cache_from_df,
     shorten_story,
 )
 
@@ -610,14 +615,19 @@ def _append_to_csv_and_cache(
                 f_out.write("\n")
             csv_df.to_csv(f_out, header=False, index=False)
 
-    # 2. Incrementally append to movies_processed.parquet (same column order)
+    # 2. Incrementally append to movies_processed.parquet & movies_core.parquet
     new_parq_df = _build_parquet_rows(unique_records)[df_existing.columns]
     updated_df = pd.concat([df_existing, new_parq_df], ignore_index=True)
     tmp_parq = CACHE_DIR / "movies_processed.tmp.parquet"
     updated_df.to_parquet(tmp_parq, index=False, compression="snappy")
     os.replace(tmp_parq, CACHE_PARQUET)
+    build_core_cache_from_df(updated_df)
+    build_search_cache_from_df(updated_df)
 
     # 3. Incrementally stack TF-IDF matrix without retraining 1.07M rows
+    import joblib
+    import scipy.sparse as sp
+
     if tfidf_vec is None and TFIDF_VEC_PATH.exists():
         tfidf_vec = joblib.load(TFIDF_VEC_PATH)
     if tfidf_matrix is None and TFIDF_MATRIX_PATH.exists():

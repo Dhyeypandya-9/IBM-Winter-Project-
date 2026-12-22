@@ -10,20 +10,22 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import joblib
 import numpy as np
 import pandas as pd
 import requests
-import scipy.sparse as sp
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import linear_kernel
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
+    from sklearn.feature_extraction.text import TfidfVectorizer
 
 BASE_DIR = Path(__file__).resolve().parent
 DATASET_PATH = BASE_DIR / "cineflix_movies_series.csv"
 CACHE_DIR = BASE_DIR / ".cineflix_cache"
 CACHE_PARQUET = CACHE_DIR / "movies_processed.parquet"
+CACHE_CORE_PARQUET = CACHE_DIR / "movies_core.parquet"
+CACHE_SEARCH_PARQUET = CACHE_DIR / "movies_search.parquet"
 ENRICH_PARQUET = CACHE_DIR / "enrichment.parquet"
 TFIDF_MATRIX_PATH = CACHE_DIR / "tfidf_matrix.npz"
 TFIDF_VEC_PATH = CACHE_DIR / "tfidf_vectorizer.joblib"
@@ -32,6 +34,22 @@ POSTER_CACHE_PATH = CACHE_DIR / "poster_cache.json"
 TRAILER_CACHE_PATH = CACHE_DIR / "trailer_cache.json"
 SERIES_CACHE_PATH = CACHE_DIR / "series_meta_cache.json"
 WATCHLIST_PATH = CACHE_DIR / "watchlist.json"
+
+CORE_COLUMNS = [
+    "imdb_id",
+    "title",
+    "content_type",
+    "format_label",
+    "year",
+    "genres_list",
+    "genres_pipe",
+    "countries_list",
+    "countries_pipe",
+    "imdb_rating",
+    "imdb_votes",
+    "weighted_score",
+    "tagline",
+]
 
 REQUIRED_COLUMNS = [
     "imdb_id",
@@ -247,6 +265,8 @@ def build_cache(progress_callback: Optional[Callable[[str, float], None]] = None
         progress_callback("Saving compressed Parquet cache...", 0.85)
 
     out_df.to_parquet(CACHE_PARQUET, index=False, compression="snappy")
+    build_core_cache_from_df(out_df)
+    build_search_cache_from_df(out_df)
 
     genres_sorted = [g for g in _count_pipe_tokens(out_df["genres_pipe"]) if g != "Uncategorized"]
     countries_sorted = [c for c in _count_pipe_tokens(out_df["countries_pipe"]) if c != "Unknown"]
@@ -272,6 +292,82 @@ def build_cache(progress_callback: Optional[Callable[[str, float], None]] = None
     return out_df, metadata
 
 
+def build_core_cache_from_df(full_df: pd.DataFrame) -> pd.DataFrame:
+    """Save lean ~39 MB core index for sub-3s Streamlit cold startup."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    core_df = full_df[CORE_COLUMNS].copy()
+    for cat_col in ("content_type", "format_label", "tagline"):
+        core_df[cat_col] = core_df[cat_col].astype("category")
+    core_df.to_parquet(CACHE_CORE_PARQUET, index=False, compression="snappy")
+    return core_df
+
+
+def build_search_cache_from_df(full_df: pd.DataFrame) -> pd.DataFrame:
+    """Build 2-column normalized search index (title_norm, people_low) for sub-200ms search."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    t_norm = _normalize_title_series(full_df["title"])
+    dirs = full_df["directors"].fillna("").astype(str) if "directors" in full_df.columns else pd.Series("", index=full_df.index)
+    cast = full_df["cast"].fillna("").astype(str) if "cast" in full_df.columns else pd.Series("", index=full_df.index)
+    people = (dirs + " " + cast).str.lower()
+    search_df = pd.DataFrame({"title_norm": t_norm, "people_low": people})
+    search_df.to_parquet(CACHE_SEARCH_PARQUET, index=False, compression="snappy")
+    return search_df
+
+
+def load_search_data() -> pd.DataFrame:
+    """Load compact 2-column search index without touching 244MB movies_processed.parquet."""
+    if CACHE_SEARCH_PARQUET.exists():
+        return pd.read_parquet(CACHE_SEARCH_PARQUET)
+    if CACHE_PARQUET.exists():
+        sub_df = pd.read_parquet(CACHE_PARQUET, columns=["title", "directors", "cast"])
+        return build_search_cache_from_df(sub_df)
+    full_df, _ = build_cache()
+    return build_search_cache_from_df(full_df)
+
+
+def load_tfidf_only() -> tuple[Any, Any]:
+    """Load cached TF-IDF vectorizer & matrix directly without reading 244MB parquet."""
+    import joblib
+    import scipy.sparse as sp
+
+    if TFIDF_MATRIX_PATH.exists() and TFIDF_VEC_PATH.exists():
+        vec = joblib.load(TFIDF_VEC_PATH)
+        mat = sp.load_npz(TFIDF_MATRIX_PATH)
+        return vec, mat
+    full_df, _ = load_and_prepare_data()
+    return load_or_build_tfidf(full_df)
+
+
+def load_core_data(
+    progress_callback: Optional[Callable[[str, float], None]] = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Load lean ~39 MB core Parquet + metadata JSON for fast app startup."""
+    if CACHE_CORE_PARQUET.exists() and METADATA_PATH.exists():
+        df_core = pd.read_parquet(CACHE_CORE_PARQUET)
+        metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
+        return df_core, metadata
+    if CACHE_PARQUET.exists() and METADATA_PATH.exists():
+        full_df = pd.read_parquet(CACHE_PARQUET, columns=CORE_COLUMNS)
+        df_core = build_core_cache_from_df(full_df)
+        metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
+        return df_core, metadata
+    full_df, metadata = build_cache(progress_callback=progress_callback)
+    return full_df[CORE_COLUMNS].copy(), metadata
+
+
+def fetch_single_title_details(imdb_id: str, fallback_row: pd.Series) -> pd.Series:
+    """Fetch complete 28-column details for a single clicked poster via Parquet filter pushdown."""
+    tt_id = str(imdb_id or "").strip()
+    if tt_id and CACHE_PARQUET.exists():
+        try:
+            hit = pd.read_parquet(CACHE_PARQUET, filters=[("imdb_id", "==", tt_id)])
+            if not hit.empty:
+                return hit.iloc[0]
+        except Exception:
+            pass
+    return fallback_row
+
+
 def load_and_prepare_data(
     progress_callback: Optional[Callable[[str, float], None]] = None,
 ) -> tuple[pd.DataFrame, dict]:
@@ -289,7 +385,11 @@ def load_and_prepare_data(
 def load_or_build_tfidf(
     df: pd.DataFrame,
     progress_callback: Optional[Callable[[str, float], None]] = None,
-) -> tuple[TfidfVectorizer, sp.csr_matrix]:
+) -> tuple[Any, Any]:
+    import joblib
+    import scipy.sparse as sp
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     if TFIDF_MATRIX_PATH.exists() and TFIDF_VEC_PATH.exists():
         if progress_callback:
@@ -452,10 +552,261 @@ def smart_filter_selection(
     return res, note
 
 
+def _sort_candidates_by_preference(
+    candidates: pd.DataFrame,
+    sort_by: str,
+    has_multi_pref: bool,
+) -> pd.DataFrame:
+    """Sort candidate frame by user-selected sort mode with multi-selection tie-breaker."""
+    if sort_by == "Highest IMDb Rating":
+        sort_cols = ["multi_match", "imdb_rating", "imdb_votes"] if has_multi_pref else ["imdb_rating", "imdb_votes"]
+    elif sort_by == "Most Popular (Votes)":
+        sort_cols = ["multi_match", "imdb_votes", "imdb_rating"] if has_multi_pref else ["imdb_votes", "imdb_rating"]
+    elif sort_by == "Newest Releases":
+        sort_cols = ["multi_match", "year", "weighted_score"] if has_multi_pref else ["year", "weighted_score"]
+    else:
+        sort_cols = ["multi_match", "weighted_score", "imdb_votes"] if has_multi_pref else ["weighted_score", "imdb_votes"]
+    return candidates.sort_values(by=sort_cols, ascending=[False] * len(sort_cols), na_position="last")
+
+
+def _normalize_title_series(series: pd.Series) -> pd.Series:
+    """Normalize titles in vectorized form (fold dotted initials & punctuation like K.G.F -> kgf)."""
+    return (
+        series.astype(str)
+        .str.lower()
+        .str.replace(r"(?<=\b[a-z0-9])\.(?=[a-z0-9]\b)", "", regex=True)
+        .str.replace(r"[^a-z0-9]+", " ", regex=True)
+        .str.strip()
+    )
+
+
+def _compute_multi_match(
+    frame: pd.DataFrame,
+    selected_genres: list[str] | None,
+    selected_countries: list[str] | None,
+) -> np.ndarray:
+    multi_score = np.zeros(len(frame), dtype=np.float32)
+    if selected_genres and len(selected_genres) > 1:
+        g_hits = np.zeros(len(frame), dtype=np.float32)
+        for g in selected_genres:
+            g_hits += frame["genres_pipe"].str.contains(f"|{g}|", regex=False).to_numpy(dtype=np.float32)
+        multi_score += g_hits / float(len(selected_genres))
+    if selected_countries and len(selected_countries) > 1 and "countries_pipe" in frame.columns:
+        c_hits = np.zeros(len(frame), dtype=np.float32)
+        for c in selected_countries:
+            c_hits += frame["countries_pipe"].str.contains(f"|{c}|", regex=False).to_numpy(dtype=np.float32)
+        multi_score += c_hits / float(len(selected_countries))
+    return multi_score
+
+
+def search_movies_fast(
+    core_df: pd.DataFrame,
+    search_meta: pd.DataFrame,
+    filtered_indices: np.ndarray,
+    query: str,
+    sort_by: str = "Smart Recommendation Score",
+    top_n: int = 12,
+    offset: int = 0,
+    selected_genres: list[str] | None = None,
+    selected_countries: list[str] | None = None,
+    selected_content_types: list[str] | None = None,
+    selected_formats: list[str] | None = None,
+    year_range: tuple[int, int] | None = None,
+    min_rating: float = 0.0,
+    is_prefix_mode: bool = False,
+    tfidf_getter: Optional[Callable[[], tuple[Any, Any]]] = None,
+) -> pd.DataFrame:
+    """Sub-200ms vectorized prefix, title, director, actor & lazy-TFIDF search on lean caches."""
+    from fuzzy_search import normalize_text
+
+    q_norm = normalize_text(query)
+    if not q_norm:
+        out_empty = core_df.iloc[0:0].copy()
+        out_empty.attrs["total_matched"] = 0
+        return out_empty
+
+    q_tokens_all = [t for t in re.findall(r"[a-z0-9]+", q_norm) if t]
+    q_compact = q_norm.replace(" ", "")
+    has_multi_pref = bool(
+        (selected_genres and len(selected_genres) > 1)
+        or (selected_countries and len(selected_countries) > 1)
+    )
+
+    # 1-character fast prefix path (e.g. 'a' -> Avatar, Attack on Titan, Avengers...)
+    if len(q_compact) == 1:
+        t_sub = search_meta["title_norm"].iloc[filtered_indices]
+        hit_mask = t_sub.str.startswith(q_compact).to_numpy()
+        hit_idx = filtered_indices[hit_mask]
+        matched = core_df.iloc[hit_idx].copy()
+        if not matched.empty:
+            matched["multi_match"] = _compute_multi_match(matched, selected_genres, selected_countries) if has_multi_pref else np.float32(0.0)
+            matched["similarity_score"] = np.float32(1.0)
+            matched["match_pct"] = np.float32(99.0)
+            matched = _sort_candidates_by_preference(matched, sort_by, has_multi_pref)
+        out = matched.iloc[offset : offset + top_n].copy()
+        out.attrs["total_matched"] = int(len(matched))
+        return out
+
+    q_tokens = (
+        q_tokens_all[:4]
+        if len(q_tokens_all) >= 2
+        else [t for t in q_tokens_all if len(t) >= 2][:4]
+    )
+
+    def _score_pool(pool_idx: np.ndarray, sims_vec: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if len(pool_idx) == 0:
+            z = np.zeros(0, dtype=np.float32)
+            return np.zeros(0, dtype=bool), z, z
+
+        t_sub = search_meta["title_norm"].iloc[pool_idx]
+        p_sub = search_meta["people_low"].iloc[pool_idx]
+        c_sub = core_df["countries_list"].iloc[pool_idx].astype(str).str.lower()
+
+        title_exact = (t_sub == q_norm).to_numpy(dtype=np.float32)
+        title_starts = t_sub.str.startswith(q_norm).to_numpy(dtype=np.float32)
+        art_prefixes = ("the " + q_norm, "a " + q_norm, "an " + q_norm)
+        title_art_starts = ((title_starts == 0) & t_sub.str.startswith(art_prefixes)).to_numpy(dtype=np.float32)
+        title_word_starts = (" " + t_sub).str.contains(" " + q_norm, regex=False).to_numpy(dtype=np.float32)
+        title_phrase = t_sub.str.contains(q_norm, regex=False).to_numpy(dtype=np.float32)
+
+        people_phrase = p_sub.str.contains(q_norm, regex=False).to_numpy(dtype=np.float32)
+        people_word_starts = (" " + p_sub).str.contains(" " + q_norm, regex=False).to_numpy(dtype=np.float32)
+        country_phrase = c_sub.str.contains(q_norm, regex=False).to_numpy(dtype=np.float32)
+
+        if len(q_tokens) >= 2:
+            t_hits = np.zeros(len(pool_idx), dtype=np.float32)
+            p_hits = np.zeros(len(pool_idx), dtype=np.float32)
+            for tok in q_tokens:
+                t_hits += t_sub.str.contains(tok, regex=False).to_numpy(dtype=np.float32)
+                p_hits += p_sub.str.contains(tok, regex=False).to_numpy(dtype=np.float32)
+            title_tok_ratio = t_hits / float(len(q_tokens))
+            people_tok_ratio = p_hits / float(len(q_tokens))
+        else:
+            title_tok_ratio = title_phrase
+            people_tok_ratio = people_phrase
+
+        norm_wr = core_df["weighted_score"].iloc[pool_idx].fillna(0.0).to_numpy(dtype=np.float32) / 10.0
+        pop_bonus = np.log1p(core_df["imdb_votes"].iloc[pool_idx].to_numpy(dtype=np.float32)) / 18.0
+        multi_arr = (
+            _compute_multi_match(core_df.iloc[pool_idx], selected_genres, selected_countries)
+            if has_multi_pref
+            else np.zeros(len(pool_idx), dtype=np.float32)
+        )
+        sims_arr = sims_vec if sims_vec is not None else np.zeros(len(pool_idx), dtype=np.float32)
+
+        if is_prefix_mode and len(q_compact) <= 3:
+            sims_eff = np.clip(
+                0.55 * title_starts
+                + 0.42 * title_art_starts
+                + 0.25 * title_word_starts
+                + 0.14 * people_word_starts,
+                0.0,
+                1.0,
+            )
+            has_match = (
+                (title_starts > 0) | (title_art_starts > 0) | (title_word_starts > 0) | (people_word_starts > 0)
+            )
+            if not np.any(has_match):
+                has_match = title_phrase > 0
+                sims_eff = 0.25 * title_phrase
+            blend = 0.65 * sims_eff + 0.15 * multi_arr + 0.12 * norm_wr + 0.08 * pop_bonus
+        else:
+            sims_eff = np.clip(
+                0.18 * sims_arr
+                + 0.22 * title_exact
+                + 0.26 * title_starts
+                + 0.18 * title_art_starts
+                + 0.12 * title_word_starts
+                + 0.18 * title_phrase
+                + 0.18 * title_tok_ratio
+                + 0.42 * np.maximum(people_phrase, country_phrase)
+                + 0.24 * people_tok_ratio,
+                0.0,
+                1.0,
+            )
+            tok_req = 0.99 if len(q_tokens) >= 2 else 0.5
+            has_match = (
+                (title_starts > 0)
+                | (title_art_starts > 0)
+                | (title_word_starts > 0)
+                | (title_phrase > 0)
+                | (title_tok_ratio >= tok_req)
+                | (people_phrase > 0)
+                | (people_tok_ratio >= tok_req)
+                | (country_phrase > 0)
+                | (sims_arr > 0.10)
+            )
+            blend = 0.70 * sims_eff + 0.14 * multi_arr + 0.11 * norm_wr + 0.05 * pop_bonus
+
+        return has_match, sims_eff, blend
+
+    has_match, sims_eff, blend = _score_pool(filtered_indices)
+    active_idx = filtered_indices[has_match]
+    active_sims = sims_eff[has_match]
+    active_blend = blend[has_match]
+
+    # Fast wide fallback across 1.07M rows ONLY when popular pool had <12 hits (avoids full filter scan!)
+    if len(active_idx) < 12 and len(filtered_indices) < len(search_meta):
+        t_all = search_meta["title_norm"]
+        wide_mask = t_all.str.contains(q_norm, regex=False).to_numpy()
+        if len(q_norm) >= 4:
+            wide_mask |= search_meta["people_low"].str.contains(q_norm, regex=False).to_numpy()
+        cand_wide = np.flatnonzero(wide_mask)
+        if len(cand_wide) > 0:
+            extra_idx = np.setdiff1d(cand_wide, filtered_indices, assume_unique=True)
+            if len(extra_idx) > 0:
+                extra_flt = apply_filters(
+                    core_df.iloc[extra_idx],
+                    selected_genres=selected_genres,
+                    selected_countries=selected_countries,
+                    selected_content_types=selected_content_types,
+                    selected_formats=selected_formats,
+                    year_range=year_range,
+                    min_rating=min_rating,
+                    min_votes=0,
+                    include_ai_synced=True,
+                ).index.to_numpy()
+                if len(extra_flt) > 0:
+                    if len(extra_flt) > 15000:
+                        top_w = np.argpartition(-core_df["imdb_votes"].iloc[extra_flt].to_numpy(), 15000)[:15000]
+                        extra_flt = extra_flt[top_w]
+                    e_match, e_sims, e_blend = _score_pool(extra_flt)
+                    active_idx = np.concatenate([active_idx, extra_flt[e_match]])
+                    active_sims = np.concatenate([active_sims, e_sims[e_match]])
+                    active_blend = np.concatenate([active_blend, e_blend[e_match]])
+
+    # Lazy TF-IDF semantic fallback ONLY when literal search yields 0 matches (mood/story queries)
+    if len(active_idx) == 0 and not is_prefix_mode and tfidf_getter is not None:
+        from sklearn.metrics.pairwise import linear_kernel
+
+        tfidf_vec, tfidf_mat = tfidf_getter()
+        q_vec = tfidf_vec.transform([q_norm])
+        sims_vec = linear_kernel(q_vec, tfidf_mat[filtered_indices]).ravel()
+        t_match, t_sims, t_blend = _score_pool(filtered_indices, sims_vec=sims_vec)
+        active_idx = filtered_indices[t_match]
+        active_sims = t_sims[t_match]
+        active_blend = t_blend[t_match]
+
+    total_matched = int(len(active_idx))
+    if total_matched == 0:
+        out_empty = core_df.iloc[0:0].copy()
+        out_empty.attrs["total_matched"] = 0
+        return out_empty
+
+    votes_arr = core_df["imdb_votes"].iloc[active_idx].to_numpy(dtype=np.float32)
+    order = np.lexsort((-votes_arr, -active_blend))[offset : offset + top_n]
+    chosen_idx = active_idx[order]
+    res = core_df.iloc[chosen_idx].copy()
+    res["similarity_score"] = active_sims[order]
+    res["match_pct"] = np.clip(active_sims[order] * 115.0, 0.0, 99.0)
+    res.attrs["total_matched"] = total_matched
+    return res
+
+
 def recommend_movies(
     df: pd.DataFrame,
-    tfidf_vec: TfidfVectorizer,
-    tfidf_matrix: sp.csr_matrix,
+    tfidf_vec: TfidfVectorizer | None,
+    tfidf_matrix: sp.csr_matrix | None,
     filtered_df: pd.DataFrame,
     mood_query: str = "",
     sort_by: str = "Smart Recommendation Score",
@@ -463,6 +814,8 @@ def recommend_movies(
     offset: int = 0,
     selected_genres: list[str] | None = None,
     selected_countries: list[str] | None = None,
+    is_prefix_mode: bool = False,
+    only_matches: bool = True,
 ) -> pd.DataFrame:
     """Rank and return top movie/series recommendations matching user selections accurately."""
     if filtered_df.empty:
@@ -492,41 +845,97 @@ def recommend_movies(
         candidates["multi_match"] = np.float32(0.0)
 
     if mood_query.strip():
-        q_raw = mood_query.strip().lower()
+        from fuzzy_search import normalize_text
+
+        q_norm = normalize_text(mood_query)
+        q_raw = q_norm or mood_query.strip().lower()
+        q_tokens_all = [t for t in re.findall(r"[a-z0-9]+", q_raw) if t]
+        q_compact = q_raw.replace(" ", "")
+
+        # Fast path for single-letter prefix searches (e.g. 'a' -> Avatar, Avengers, Alien...)
+        if len(q_compact) == 1:
+            titles_norm = _normalize_title_series(candidates["title"])
+            mask_one = titles_norm.str.startswith(q_compact)
+            matched_one = candidates.loc[mask_one].copy()
+            if not matched_one.empty:
+                matched_one["similarity_score"] = np.float32(1.0)
+                matched_one["has_match"] = np.int8(1)
+                matched_one["match_pct"] = np.float32(99.0)
+                matched_one = _sort_candidates_by_preference(matched_one, sort_by, has_multi_pref)
+            out_one = matched_one.iloc[offset : offset + top_n].copy()
+            out_one.attrs["total_matched"] = int(len(matched_one))
+            return out_one
+
+        from sklearn.metrics.pairwise import linear_kernel
+
         q_vec = tfidf_vec.transform([q_raw])
         idx = candidates.index.to_numpy()
         sims = linear_kernel(q_vec, tfidf_matrix[idx]).ravel()
         norm_wr = candidates["weighted_score"].fillna(0.0).to_numpy() / 10.0
 
-        # Pre-prune huge >60k pools before multi-field metadata substring matching for <0.4s latency
+        # Pre-prune huge >60k pools before multi-field normalization for <0.4s latency
         if len(candidates) > 60000:
-            title_fast = candidates["title"].str.lower().str.contains(q_raw, regex=False).to_numpy(dtype=np.float32)
+            titles_low_all = candidates["title"].str.lower()
+            if len(q_compact) <= 4:
+                flex_pat = r"[\.\-\s]*".join(re.escape(c) for c in q_compact)
+            elif len(q_tokens_all) >= 2:
+                flex_pat = r"[\s\-\.\:]*".join(re.escape(t) for t in q_tokens_all[:4])
+            else:
+                flex_pat = re.escape(q_raw)
+            title_start_fast = titles_low_all.str.startswith(q_raw).to_numpy(dtype=np.float32)
+            title_fast = titles_low_all.str.contains(flex_pat, regex=True).to_numpy(dtype=np.float32)
             dir_fast = candidates["directors"].fillna("").str.lower().str.contains(q_raw, regex=False).to_numpy(dtype=np.float32)
             cast_fast = candidates["cast"].fillna("").str.lower().str.contains(q_raw, regex=False).to_numpy(dtype=np.float32)
-            pre_score = 0.45 * sims + 0.30 * title_fast + 0.30 * np.maximum(dir_fast, cast_fast) + 0.10 * norm_wr
+            pre_score = (
+                0.45 * sims
+                + 0.35 * title_start_fast
+                + 0.30 * title_fast
+                + 0.30 * np.maximum(dir_fast, cast_fast)
+                + 0.10 * norm_wr
+            )
             keep_pos = np.argpartition(-pre_score, 30000)[:30000]
             candidates = candidates.iloc[keep_pos].copy()
             sims = sims[keep_pos]
             norm_wr = norm_wr[keep_pos]
 
-        titles_low = candidates["title"].str.lower()
-        title_exact = (titles_low == q_raw).to_numpy(dtype=np.float32)
-        title_phrase = titles_low.str.contains(q_raw, regex=False).to_numpy(dtype=np.float32)
+        titles_norm = _normalize_title_series(candidates["title"])
+        titles_no_art = titles_norm.str.replace(r"^(?:the|a|an)\s+", "", regex=True)
+
+        title_exact = (titles_norm == q_raw).to_numpy(dtype=np.float32)
+        title_starts = titles_norm.str.startswith(q_raw).to_numpy(dtype=np.float32)
+        title_art_starts = (
+            (title_starts == 0) & titles_no_art.str.startswith(q_raw)
+        ).to_numpy(dtype=np.float32)
+        title_word_starts = (
+            (" " + titles_norm).str.contains(" " + q_raw, regex=False).to_numpy(dtype=np.float32)
+        )
+        title_phrase = titles_norm.str.contains(q_raw, regex=False).to_numpy(dtype=np.float32)
 
         meta_phrase = np.zeros(len(candidates), dtype=np.float32)
+        meta_word_starts = np.zeros(len(candidates), dtype=np.float32)
         for col in ("directors", "cast", "countries_list", "languages", "overview"):
             if col in candidates.columns:
+                col_low = candidates[col].fillna("").str.lower()
                 meta_phrase = np.maximum(
                     meta_phrase,
-                    candidates[col].fillna("").str.lower().str.contains(q_raw, regex=False).to_numpy(dtype=np.float32),
+                    col_low.str.contains(q_raw, regex=False).to_numpy(dtype=np.float32),
                 )
+                if col in ("directors", "cast"):
+                    meta_word_starts = np.maximum(
+                        meta_word_starts,
+                        (" " + col_low).str.contains(" " + q_raw, regex=False).to_numpy(dtype=np.float32),
+                    )
 
-        q_tokens = [t for t in re.findall(r"[a-z0-9]+", q_raw) if len(t) >= 2][:4]
+        q_tokens = (
+            q_tokens_all[:4]
+            if len(q_tokens_all) >= 2
+            else [t for t in q_tokens_all if len(t) >= 2][:4]
+        )
         meta_hits = np.zeros(len(candidates), dtype=np.float32)
         title_tok_hits = np.zeros(len(candidates), dtype=np.float32)
         if q_tokens:
             for tok in q_tokens:
-                title_tok_hits += titles_low.str.contains(tok, regex=False).to_numpy(dtype=np.float32)
+                title_tok_hits += titles_norm.str.contains(tok, regex=False).to_numpy(dtype=np.float32)
                 tok_in_meta = np.zeros(len(candidates), dtype=bool)
                 for col in ("directors", "cast", "countries_list", "languages", "overview"):
                     if col in candidates.columns:
@@ -538,45 +947,73 @@ def recommend_movies(
             title_tok_ratio = np.zeros(len(candidates), dtype=np.float32)
             meta_ratio = np.zeros(len(candidates), dtype=np.float32)
 
-        sims_eff = np.clip(
-            0.22 * sims
-            + 0.35 * title_phrase
-            + 0.25 * title_exact
-            + 0.18 * title_tok_ratio
-            + 0.42 * meta_phrase
-            + 0.25 * meta_ratio,
-            0.0,
-            1.0,
-        )
         pop_bonus = np.log1p(candidates["imdb_votes"].to_numpy()) / 18.0
+
+        if is_prefix_mode and len(q_compact) <= 3:
+            sims_eff = np.clip(
+                0.55 * title_starts
+                + 0.42 * title_art_starts
+                + 0.25 * title_word_starts
+                + 0.14 * meta_word_starts,
+                0.0,
+                1.0,
+            )
+            has_match_mask = (
+                (title_starts > 0) | (title_art_starts > 0) | (title_word_starts > 0) | (meta_word_starts > 0)
+            )
+            if not np.any(has_match_mask):
+                has_match_mask = title_phrase > 0
+                sims_eff = 0.25 * title_phrase
+            blend = 0.65 * sims_eff + 0.15 * candidates["multi_match"] + 0.12 * norm_wr + 0.08 * pop_bonus
+        else:
+            sims_eff = np.clip(
+                0.18 * sims
+                + 0.22 * title_exact
+                + 0.26 * title_starts
+                + 0.18 * title_art_starts
+                + 0.12 * title_word_starts
+                + 0.18 * title_phrase
+                + 0.18 * title_tok_ratio
+                + 0.40 * meta_phrase
+                + 0.22 * meta_ratio,
+                0.0,
+                1.0,
+            )
+            has_match_mask = (
+                (title_starts > 0)
+                | (title_art_starts > 0)
+                | (title_word_starts > 0)
+                | (title_phrase > 0)
+                | (title_tok_ratio >= (0.99 if len(q_tokens) >= 2 else 0.5))
+                | (meta_phrase > 0)
+                | (meta_ratio >= (0.99 if len(q_tokens) >= 2 else 0.5))
+                | (sims > 0.10)
+            )
+            blend = 0.70 * sims_eff + 0.14 * candidates["multi_match"] + 0.11 * norm_wr + 0.05 * pop_bonus
+
         candidates["similarity_score"] = sims_eff
-        candidates["has_match"] = (
-            (sims > 0.01) | (title_phrase > 0) | (title_tok_ratio > 0) | (meta_phrase > 0) | (meta_ratio > 0)
-        ).astype(np.int8)
+        candidates["has_match"] = has_match_mask.astype(np.int8)
         candidates["match_pct"] = np.clip(sims_eff * 115.0, 0.0, 99.0)
-        candidates["blend_score"] = 0.70 * sims_eff + 0.14 * candidates["multi_match"] + 0.11 * norm_wr + 0.05 * pop_bonus
+        candidates["blend_score"] = blend
+
+        if only_matches:
+            matched = candidates.loc[candidates["has_match"] == 1].sort_values(
+                by=["blend_score", "imdb_votes"], ascending=[False, False]
+            )
+            out = matched.iloc[offset : offset + top_n].copy()
+            out.attrs["total_matched"] = int(len(matched))
+            return out
+
         candidates = candidates.sort_values(
             by=["has_match", "blend_score", "imdb_votes"], ascending=[False, False, False]
         )
+        out = candidates.iloc[offset : offset + top_n].copy()
+        out.attrs["total_matched"] = int(candidates["has_match"].sum())
+        return out
     else:
         candidates["similarity_score"] = 0.0
         candidates["match_pct"] = 0.0
-        if sort_by == "Highest IMDb Rating":
-            sort_cols = ["multi_match", "imdb_rating", "imdb_votes"] if has_multi_pref else ["imdb_rating", "imdb_votes"]
-            asc_flags = [False] * len(sort_cols)
-            candidates = candidates.sort_values(by=sort_cols, ascending=asc_flags, na_position="last")
-        elif sort_by == "Most Popular (Votes)":
-            sort_cols = ["multi_match", "imdb_votes", "imdb_rating"] if has_multi_pref else ["imdb_votes", "imdb_rating"]
-            asc_flags = [False] * len(sort_cols)
-            candidates = candidates.sort_values(by=sort_cols, ascending=asc_flags, na_position="last")
-        elif sort_by == "Newest Releases":
-            sort_cols = ["multi_match", "year", "weighted_score"] if has_multi_pref else ["year", "weighted_score"]
-            asc_flags = [False] * len(sort_cols)
-            candidates = candidates.sort_values(by=sort_cols, ascending=asc_flags, na_position="last")
-        else:
-            sort_cols = ["multi_match", "weighted_score", "imdb_votes"] if has_multi_pref else ["weighted_score", "imdb_votes"]
-            asc_flags = [False] * len(sort_cols)
-            candidates = candidates.sort_values(by=sort_cols, ascending=asc_flags)
+        candidates = _sort_candidates_by_preference(candidates, sort_by, has_multi_pref)
 
     return candidates.iloc[offset : offset + top_n]
 
@@ -609,6 +1046,8 @@ def recommend_similar_to_movie(
         return df.iloc[0:0]
 
     # 1. TF-IDF semantic similarity
+    from sklearn.metrics.pairwise import linear_kernel
+
     sims = linear_kernel(tfidf_matrix[seed_idx], tfidf_matrix[cand_indices]).ravel()
 
     # 2. Exact genre Jaccard overlap
@@ -707,7 +1146,7 @@ def fetch_posters_for_rows(rows: pd.DataFrame) -> dict[int, dict]:
                 missing_ids.append(tt_id)
 
     if missing_ids:
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             for tt_id, info in pool.map(_fetch_imdb_meta, missing_ids):
                 if info.get("poster") or tt_id not in cache:
                     cache[tt_id] = info
@@ -862,18 +1301,18 @@ def fetch_trailer_for_title(imdb_id: str, title: str, year: str, content_type: s
     return info
 
 
-def _tvmaze_get_json(url: str, timeout: float = 3.5) -> tuple[int, object]:
+def _tvmaze_get_json(url: str, timeout: float = 2.2) -> tuple[int, object]:
     """GET JSON from TVMaze with a single 429 rate-limit backoff retry."""
     for attempt in range(2):
         try:
             r = requests.get(url, timeout=timeout)
             if r.status_code == 429 and attempt == 0:
-                time.sleep(0.75)
+                time.sleep(0.35)
                 continue
             return r.status_code, (r.json() if r.status_code == 200 else None)
         except Exception:
             if attempt == 0:
-                time.sleep(0.25)
+                time.sleep(0.10)
     return 0, None
 
 
@@ -992,7 +1431,7 @@ def fetch_series_episodes_for_rows(rows: pd.DataFrame) -> dict[int, dict]:
 
     if missing:
         changed = False
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             for tt_id, info, ok in pool.map(lambda p: _fetch_series_meta_one(p[0], p[1]), missing):
                 if ok or info["episodes"] > 0:
                     to_save = dict(info)
