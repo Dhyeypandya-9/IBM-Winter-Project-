@@ -1,0 +1,40 @@
+# --- API Keys & Secrets ---
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# --- CineFlix Cache & Generated Artifacts ---
+.cineflix_cache/
+*.parquet
+*.npz
+*.joblib
+*.pkl
+*.log
+
+# --- Large Dataset (>100 MB GitHub file limit; remove if using Git LFS) ---
+cineflix_movies_series.csv
+
+# --- Python Bytecode & Environments ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- OS & Editor Files ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
